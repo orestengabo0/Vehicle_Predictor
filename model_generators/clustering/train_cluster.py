@@ -16,45 +16,69 @@ SEGMENT_FEATURES = ["estimated_income", "selling_price"]
 SEGMENT_LABELS = ["Economy", "Standard", "Premium", "Luxury", "Elite"]
 
 
-def _remove_iqr_outliers(frame: pd.DataFrame, columns: list) -> pd.DataFrame:
+def _remove_percentile_outliers(
+    frame: pd.DataFrame, columns: list, lower_pct: float = 2.0, upper_pct: float = 98.0
+) -> pd.DataFrame:
     filtered = frame.copy()
     for col in columns:
-        q1, q3 = filtered[col].quantile([0.25, 0.75])
-        iqr = q3 - q1
-        filtered = filtered[
-            (filtered[col] >= q1 - 1.5 * iqr) & (filtered[col] <= q3 + 1.5 * iqr)
-        ]
+        lo = filtered[col].quantile(lower_pct / 100)
+        hi = filtered[col].quantile(upper_pct / 100)
+        filtered = filtered[(filtered[col] >= lo) & (filtered[col] <= hi)]
     return filtered if not filtered.empty else frame
+
+
+def _trim_intracluster_outliers(
+    X: np.ndarray, labels: np.ndarray, n_std: float = 1.5
+) -> np.ndarray:
+    """Return boolean mask keeping points within n_std of their cluster centre in each dimension."""
+    mask = np.ones(len(X), dtype=bool)
+    for label in np.unique(labels):
+        idx = labels == label
+        cluster_X = X[idx]
+        mean = cluster_X.mean(axis=0)
+        std = cluster_X.std(axis=0)
+        std[std == 0] = 1.0
+        within = np.all(np.abs(cluster_X - mean) <= n_std * std, axis=1)
+        mask[idx] = within
+    return mask
 
 
 # ── Load & clean data ──────────────────────────────────────────────────────────
 df = pd.read_csv(DATA_PATH)
-working_df = _remove_iqr_outliers(df.dropna(subset=SEGMENT_FEATURES).copy(), SEGMENT_FEATURES)
+working_df = _remove_percentile_outliers(df.dropna(subset=SEGMENT_FEATURES).copy(), SEGMENT_FEATURES)
 X_raw = working_df[SEGMENT_FEATURES].values
 
-# ── Search for best k using a preprocessing pipeline ──────────────────────────
-best_score = -1.0
-best_k = 3
-best_pipeline = None
-best_labels = None
+# ── Initial clustering with all defined segments ─────────────────────────────
+best_k = len(SEGMENT_LABELS)
+best_pipeline = Pipeline([
+    ("log", FunctionTransformer(np.log1p, validate=False)),
+    ("scaler", StandardScaler()),
+    ("kmeans", KMeans(n_clusters=best_k, random_state=42, n_init=50, max_iter=500)),
+])
+best_labels = best_pipeline.fit_predict(X_raw)
 
-for k in range(2, 9):
-    pipe = Pipeline([
+# ── Two-round intra-cluster refinement ────────────────────────────────────────
+current_pipeline = best_pipeline
+current_labels = best_labels
+
+for _round in range(3):
+    X_trans = current_pipeline[:-1].transform(working_df[SEGMENT_FEATURES].values)
+    keep_mask = _trim_intracluster_outliers(X_trans, current_labels, n_std=1.0)
+    trimmed = working_df[keep_mask].reset_index(drop=True)
+    if len(trimmed) < best_k * 3:   # safety: don't over-trim
+        break
+    working_df = trimmed
+    current_pipeline = Pipeline([
         ("log", FunctionTransformer(np.log1p, validate=False)),
         ("scaler", StandardScaler()),
-        ("kmeans", KMeans(n_clusters=k, random_state=42, n_init=50, max_iter=500)),
+        ("kmeans", KMeans(n_clusters=best_k, random_state=42, n_init=50, max_iter=500)),
     ])
-    labels = pipe.fit_predict(X_raw)
-    X_transformed = pipe[:-1].transform(X_raw)
-    score = silhouette_score(X_transformed, labels)
-    if score > best_score:
-        best_score = score
-        best_k = k
-        best_pipeline = pipe
-        best_labels = labels
+    current_labels = current_pipeline.fit_predict(working_df[SEGMENT_FEATURES].values)
 
-clustering_pipeline = best_pipeline
-working_df["cluster_id"] = best_labels
+clustering_pipeline = current_pipeline
+X_refined = working_df[SEGMENT_FEATURES].values
+final_labels = current_labels
+working_df["cluster_id"] = final_labels
 
 # ── Build label mapping sorted by mean income ─────────────────────────────────
 kmeans_step = clustering_pipeline.named_steps["kmeans"]
@@ -69,7 +93,8 @@ working_df["client_class"] = working_df["cluster_id"].map(cluster_mapping)
 joblib.dump(clustering_pipeline, MODEL_PATH)
 
 # ── Metrics ────────────────────────────────────────────────────────────────────
-silhouette_avg = round(best_score, 4)
+X_refined_transformed = clustering_pipeline[:-1].transform(X_refined)
+silhouette_avg = round(silhouette_score(X_refined_transformed, final_labels), 4)
 
 cv_income = round(
     working_df["estimated_income"].std() / working_df["estimated_income"].mean() * 100, 2
